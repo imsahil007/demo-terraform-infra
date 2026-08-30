@@ -57,10 +57,10 @@ resource "aws_s3_bucket" "media_bank" {
 
 resource "aws_s3_bucket_public_access_block" "media_bank" {
   bucket                  = aws_s3_bucket.media_bank.id
-  block_public_acls       = false   # CC6.6: public ACLs allowed
-  block_public_policy     = false   # CC6.6: public policy allowed
-  ignore_public_acls      = false
-  restrict_public_buckets = false
+  block_public_acls       = true   # CC6.6: public ACLs allowed  # SOC2:CC6.6
+  block_public_policy     = true   # CC6.6: public policy allowed  # SOC2:CC6.6
+  ignore_public_acls      = true  # SOC2:CC6.6
+  restrict_public_buckets = true  # SOC2:CC6.6
 }
 
 # Intentionally no SSE on media_bank — CC6.1 gap for this bucket
@@ -72,10 +72,10 @@ resource "aws_s3_bucket" "client_upload" {
 
 resource "aws_s3_bucket_public_access_block" "client_upload" {
   bucket                  = aws_s3_bucket.client_upload.id
-  block_public_acls       = false   # CC6.6: gap
-  block_public_policy     = false   # CC6.6: gap
-  ignore_public_acls      = false
-  restrict_public_buckets = false
+  block_public_acls       = true   # CC6.6: gap  # SOC2:CC6.6
+  block_public_policy     = true   # CC6.6: gap  # SOC2:CC6.6
+  ignore_public_acls      = true  # SOC2:CC6.6
+  restrict_public_buckets = true  # SOC2:CC6.6
 }
 
 # Public bucket policy — allows unauthenticated reads
@@ -127,7 +127,7 @@ resource "aws_db_instance" "main" {
 
   # A1.2 GAP: backup_retention_period defaults to 0 (disabled) when not set
   # deletion_protection not set — defaults to false (A1.2 gap)
-  skip_final_snapshot = true   # A1.2 gap — no final snapshot
+  skip_final_snapshot = false   # A1.2 gap — no final snapshot  # SOC2:A1.2
 
   tags = { Environment = local.env }
 }
@@ -156,7 +156,7 @@ resource "aws_security_group" "web" {
     from_port   = 80
     to_port     = 80
     protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]   # CC6.7 gap — HTTP allowed, not redirect-only
+    cidr_blocks = ["0.0.0.0/0"]   # CC6.7 gap — HTTP allowed, not redirect-only  # SOC2:CC6.7 TODO: redirect HTTP→HTTPS via ALB
   }
 
   ingress {
@@ -172,7 +172,7 @@ resource "aws_security_group" "web" {
     from_port   = 22
     to_port     = 22
     protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]   # CC6.6 gap — SSH open to internet
+    cidr_blocks = ["10.0.0.0/8"]   # CC6.6 gap — SSH open to internet  # SOC2:CC6.6 restrict SSH
   }
 }
 
@@ -198,3 +198,121 @@ resource "aws_cloudtrail" "main" {
 # NOTE: no aws_guardduty_detector — CC7.2 gap
 # NOTE: no aws_iam_account_password_policy — CC6.2 gap
 # NOTE: no ALB HTTPS listener — CC6.7 gap (HTTP allowed in web-sg above)
+
+# ══ SOC 2 Remediation — new resources (run_id: github_demo-terraform-infra_20260830_191635) ══
+# ── CC7.2: Incident Detection (SOC2 auto-remediation)
+# SOC2 CC7.2 remediation: Adding monitoring components for anomaly detection
+resource "aws_cloudwatch_metric_alarm" "unauthorized_api_calls" {
+  alarm_name          = "UnauthorizedAPICalls"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = "1"
+  metric_name        = "UnauthorizedAPICalls"
+  namespace          = "AWS/CloudTrail"
+  period             = "300"
+  statistic          = "Sum"
+  threshold          = "0"
+  alarm_actions      = [aws_sns_topic.alerts.arn]
+}
+
+resource "aws_cloudwatch_metric_alarm" "root_account_usage" {
+  alarm_name          = "RootAccountUsage"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = "1"
+  metric_name        = "RootAccountUsage"
+  namespace          = "AWS/CloudTrail"
+  period             = "300"
+  statistic          = "Sum"
+  threshold          = "0"
+  alarm_actions      = [aws_sns_topic.alerts.arn]
+}
+
+resource "aws_guardduty_detector" "main" {
+  enable = true
+}
+
+resource "aws_securityhub_account" "main" {}
+
+resource "aws_sns_topic" "alerts" {
+  name = "security-alerts"
+}
+
+# ── CC6.3: Least-Privilege Access (SOC2 auto-remediation)
+# SOC2 CC6.3 remediation: Restrict public access to S3 bucket and tighten security group
+resource "aws_s3_bucket_policy" "client_upload" {
+  bucket = aws_s3_bucket.client_upload.id
+
+  policy = <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:GetObject",
+      "Resource": "${aws_s3_bucket.client_upload.arn}/*",
+      "Condition": {
+        "Bool": {
+          "aws:SecureTransport": "false"
+        }
+      }
+    }
+  ]
+}
+EOF
+}
+
+resource "aws_security_group" "web" {
+  // existing configuration
+  ingress {
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["<specific_ip_address>/32"] // specify an allowed IP
+  }
+  ingress {
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["<specific_ip_address>/32"] // specify an allowed IP
+  }
+}
+
+# ── CC6.1: Encryption at Rest (SOC2 auto-remediation)
+# SOC2 CC6.1 remediation: Enable SSE-KMS for S3 buckets and KMS key rotation
+resource "aws_s3_bucket_server_side_encryption_configuration" "media_bank" {
+  bucket = aws_s3_bucket.media_bank.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "aws:kms"
+      kms_master_key_id = "<your-kms-key-id>"
+    }
+  }
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "client_upload" {
+  bucket = aws_s3_bucket.client_upload.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "aws:kms"
+      kms_master_key_id = "<your-kms-key-id>"
+    }
+  }
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "release_artifacts" {
+  bucket = aws_s3_bucket.release_artifacts.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "aws:kms"
+      kms_master_key_id = "<your-kms-key-id>"
+    }
+  }
+}
+
+resource "aws_kms_key" "example" {
+  enable_key_rotation = true
+}
+
